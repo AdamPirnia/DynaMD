@@ -658,6 +658,25 @@ exit 0
     return True
 
 
+def _resolve_vmd_executable(vmd_path):
+    """Expand ~ and $VARS (subprocess does not use a shell) and fail early with a clear message."""
+    import shutil as _shutil
+    raw = str(vmd_path or "").strip()
+    if not raw:
+        raise ValueError("VMD executable path is empty")
+    expanded = os.path.expandvars(os.path.expanduser(raw))
+    if os.sep in expanded or (os.altsep and os.altsep in expanded):
+        if not os.path.isfile(expanded):
+            raise FileNotFoundError(f"VMD executable not found: {raw!r} (resolved to {expanded!r})")
+        if not os.access(expanded, os.X_OK):
+            raise PermissionError(f"VMD executable is not executable: {expanded!r}")
+        return expanded
+    found = _shutil.which(expanded)
+    if found is None:
+        raise FileNotFoundError(f"VMD executable {raw!r} not found on PATH; give a full path or load the module")
+    return found
+
+
 def _run_velocity_vmd_script(index, vmd_path, common_term="", output_dir="logs", baseDir="", output_pattern=None, output_io_spec=None):
     """Run a single VMD velocity extraction script and return results."""
     
@@ -669,7 +688,7 @@ def _run_velocity_vmd_script(index, vmd_path, common_term="", output_dir="logs",
     log_path = os.path.join(output_dir, log_filename)
     
     # Build VMD command - ensure proper quoting for paths with spaces
-    command = [vmd_path, "-dispdev", "text", "-e", script_path]
+    command = [_resolve_vmd_executable(vmd_path), "-dispdev", "text", "-e", script_path]
     
     print(f"Command: {' '.join(command)}")
     print(f"Script path: {script_path}")

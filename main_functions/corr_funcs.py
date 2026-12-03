@@ -127,6 +127,79 @@ def _prepare_vector_multiple(array: np.ndarray) -> np.ndarray:
     )
 
 
+VECTOR_COMPONENT_INDEX = {"x": 0, "y": 1, "z": 2}
+
+
+def detect_array_kind(shape: tuple[int, ...], num_particles: int | None, variable_mode: str) -> str | None:
+    """Infer whether an input array holds scalars or 3-vectors from its shape.
+
+    Returns "scalar", "vector", or None when the shape cannot be classified
+    unambiguously (the normal shape validation then applies).
+
+    A scalar file for N particles has N columns; a vector file has 3N columns
+    (flattened) or shape (n_frames, N, 3). With Number of Particles unknown
+    the shape is only conclusive for a single series: (n,)/(n,1) vs (n,3).
+    """
+    if len(shape) == 3:
+        return "vector" if shape[2] == 3 else None
+    if len(shape) == 1:
+        return "scalar"
+    if len(shape) != 2:
+        return None
+    columns = int(shape[1])
+    total = int(num_particles or 0)
+    if total > 0:
+        if columns == 3 * total:
+            return "vector"
+        if columns == total:
+            return "scalar"
+        return None
+    if str(variable_mode).strip().lower() == "single":
+        if columns == 1:
+            return "scalar"
+        if columns == 3:
+            return "vector"
+    return None
+
+
+def peek_array_shape(path: str, io_spec: dict[str, Any] | None) -> tuple[int, ...] | None:
+    """Return the shape of an input file without loading it fully.
+
+    Binary .npy files are memory-mapped; text files report the column count
+    of the first data row (the frame count is not needed for classification
+    and is returned as -1). Returns None if the file cannot be inspected.
+    """
+    try:
+        mode = str((io_spec or {}).get("mode", "text")).lower()
+        if mode == "binary":
+            return tuple(np.load(path, allow_pickle=False, mmap_mode="r").shape)
+        with open(path, "r", encoding="utf-8") as handle:
+            for line in handle:
+                stripped = line.strip()
+                if stripped and not stripped.startswith("#"):
+                    return (-1, len(stripped.split()))
+    except Exception:
+        return None
+    return None
+
+
+def extract_vector_component(array: np.ndarray, component: str) -> np.ndarray:
+    """Take one Cartesian component (x/y/z) from vector data of every particle.
+
+    Accepts (n_frames, 3), (n_frames, N, 3) or flattened (n_frames, 3N)
+    [x0,y0,z0,x1,y1,z1,...] and returns scalar columns of shape (n_frames, N).
+    """
+    key = str(component).strip().lower()
+    if key not in VECTOR_COMPONENT_INDEX:
+        raise ValueError("vector component must be 'x', 'y', or 'z'")
+    values = np.asarray(array)
+    if values.ndim == 2 and values.shape[1] % 3 == 0:
+        values = values.reshape(values.shape[0], values.shape[1] // 3, 3)
+    if values.ndim != 3 or values.shape[2] != 3:
+        raise ValueError("cannot extract a component: input is not vector data")
+    return values[:, :, VECTOR_COMPONENT_INDEX[key]]
+
+
 def _scalar_single_correlation(
     array1: np.ndarray,
     array2: np.ndarray,
@@ -396,6 +469,45 @@ def _select_particle_columns(
     return values
 
 
+def _resolve_input_array(array: np.ndarray, params: dict[str, Any], declared_kind: str, label: str) -> np.ndarray:
+    """Check the declared Data Type against the actual data and select particles.
+
+    - declared vector, data scalar -> error.
+    - declared scalar, data vector -> error unless a component (x/y/z) was
+      chosen at generation time; then that component is taken from every
+      selected particle and the result is processed as scalar data.
+    """
+    declared = str(declared_kind).strip().lower()
+    detected = detect_array_kind(np.shape(array), params["num_particles"], params["variable_mode"])
+    component = params.get("vector_component")
+    if declared == "vector" and detected == "scalar":
+        raise ValueError(
+            f"{label}: Data Type is 'vector' but the data looks scalar "
+            f"(shape {tuple(np.shape(array))}). Set Data Type to 'scalar' or provide vector data."
+        )
+    if declared == "scalar" and detected == "vector":
+        if not component:
+            raise ValueError(
+                f"{label}: Data Type is 'scalar' but the data is vector (shape {tuple(np.shape(array))}). "
+                "Regenerate the script from the GUI and choose the x, y or z component."
+            )
+        selected = _select_particle_columns(
+            array,
+            array_kind="vector",
+            num_particles=params["num_particles"],
+            particle_indices=params["particle_indices"],
+            label=label,
+        )
+        return extract_vector_component(selected, component)
+    return _select_particle_columns(
+        array,
+        array_kind=declared,
+        num_particles=params["num_particles"],
+        particle_indices=params["particle_indices"],
+        label=label,
+    )
+
+
 def _calculate_correlation_file_task(params: dict[str, Any]) -> dict[str, Any]:
     index = params["index"]
     baseDir = params["baseDir"]
@@ -437,20 +549,9 @@ def _calculate_correlation_file_task(params: dict[str, Any]) -> dict[str, Any]:
             array2 = array1
         else:
             array2 = array2[:: params["array2_stride"]]
-        array1 = _select_particle_columns(
-            array1,
-            array_kind=params["array1_kind"],
-            num_particles=params["num_particles"],
-            particle_indices=params["particle_indices"],
-            label="Array 1",
-        )
-        array2 = array1 if array2 is array1 else _select_particle_columns(
-            array2,
-            array_kind=params["array2_kind"],
-            num_particles=params["num_particles"],
-            particle_indices=params["particle_indices"],
-            label="Array 2",
-        )
+        array1_shared = array2 is array1
+        array1 = _resolve_input_array(array1, params, params["array1_kind"], "Array 1")
+        array2 = array1 if array1_shared else _resolve_input_array(array2, params, params["array2_kind"], "Array 2")
         variance, series = calculate_correlation(
             array1,
             array2,
@@ -523,6 +624,7 @@ def calculate_correlation_from_files(
     variable_mode: str = "single",
     acf_mode: str = "acf",
     coef: float = 3.0,
+    vector_component: str | None = None,
     dcd_indices: list[int] | None = None,
     num_particles: int | None = None,
     particle_indices: list[int] | None = None,
@@ -569,6 +671,7 @@ def calculate_correlation_from_files(
             "variable_mode": variable_mode,
             "subtract_mean": subtract_mean,
             "coef": coef,
+            "vector_component": vector_component,
             "num_particles": num_particles,
             "particle_indices": particle_indices,
             "common_term": common_term,

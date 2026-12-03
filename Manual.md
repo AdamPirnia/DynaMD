@@ -182,6 +182,7 @@ This section exists in all modules. It controls whether a SLURM submit script is
 
 Fields:
 
+- `Submit script name`: name of the generated SLURM submit script (first field). Leave empty to use the module's default name. Subfolders are allowed; the `.sh` extension is added automatically. In Coordinates Extraction this is the controller script, and the per-step scripts get `_St1`, `_St2`, `_St3` suffixes.
 - `Nodes`: number of requested compute nodes
 - `Partition`: SLURM partition or queue
 - `QOS`: quality-of-service name if your cluster uses one
@@ -205,7 +206,6 @@ Fields:
 
 - `Output folder name`: folder that will be created for this module’s generated files
 - `Main script file`: main Python analysis script that will be generated
-- `Submit script file`: SLURM submit script file name
 
 Buttons:
 
